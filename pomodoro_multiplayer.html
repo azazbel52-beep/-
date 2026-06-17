@@ -1,0 +1,590 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>🌸 غرفة الدراسة</title>
+<link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;900&display=swap" rel="stylesheet"/>
+
+<!-- Firebase SDK -->
+<script type="module">
+import { initializeApp }                        from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+import { getDatabase, ref, set, get, update,
+         onValue, serverTimestamp, push, remove }
+       from "https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js";
+
+// ══════════════════════════════════════════════════════════════
+//  🔧  PASTE YOUR FIREBASE CONFIG HERE
+//  1. اذهب لـ https://console.firebase.google.com
+//  2. أنشئ مشروع جديد
+//  3. اضغط "Add app" → Web
+//  4. انسخ الـ config وضعه هنا
+// ══════════════════════════════════════════════════════════════
+const firebaseConfig = {
+  apiKey:            "PASTE_YOUR_API_KEY",
+  authDomain:        "PASTE.firebaseapp.com",
+  databaseURL:       "https://PASTE-default-rtdb.firebaseio.com",
+  projectId:         "PASTE_PROJECT_ID",
+  storageBucket:     "PASTE.appspot.com",
+  messagingSenderId: "PASTE_SENDER_ID",
+  appId:             "PASTE_APP_ID"
+};
+// ══════════════════════════════════════════════════════════════
+
+const app = initializeApp(firebaseConfig);
+const db  = getDatabase(app);
+
+// ── Constants ─────────────────────────────────────────────────
+const STUDY_SEC = 90 * 60;
+const BREAK_SEC = 15 * 60;
+const CIRCUM    = 2 * Math.PI * 108;
+
+// ── State ─────────────────────────────────────────────────────
+let roomId = null, userName = null, userId = null;
+let isStudy = true, totalSec = STUDY_SEC, remaining = STUDY_SEC;
+let running = false, tickInterval = null;
+let isHost  = false;
+let unsubRoom = null;
+
+// ── DOM ───────────────────────────────────────────────────────
+const screens = {
+  login:  document.getElementById('screen-login'),
+  room:   document.getElementById('screen-room'),
+  app:    document.getElementById('screen-app'),
+};
+function show(name) {
+  Object.values(screens).forEach(s => s.classList.add('hidden'));
+  screens[name].classList.remove('hidden');
+}
+
+// ── Petal rain ────────────────────────────────────────────────
+const petalBox = document.getElementById('petals');
+for (let i=0;i<18;i++){
+  const p=document.createElement('div');
+  p.className='petal';
+  p.style.left=Math.random()*100+'vw';
+  p.style.animationDuration=(8+Math.random()*10)+'s';
+  p.style.animationDelay=(Math.random()*12)+'s';
+  p.style.width=(12+Math.random()*14)+'px';
+  p.style.height=(14+Math.random()*16)+'px';
+  petalBox.appendChild(p);
+}
+
+// ── Auth / room logic ─────────────────────────────────────────
+function genId(n=8){ return Math.random().toString(36).slice(2,2+n).toUpperCase(); }
+
+window.joinOrCreate = async function(){
+  const nameInput = document.getElementById('nameInput').value.trim();
+  const roomInput = document.getElementById('roomInput').value.trim().toUpperCase();
+  if(!nameInput){ toast('⚠️ أدخل اسمك'); return; }
+
+  userName = nameInput;
+  userId   = genId(10);
+
+  if(roomInput){
+    // Join existing room
+    const snap = await get(ref(db, `rooms/${roomInput}`));
+    if(!snap.exists()){ toast('❌ الغرفة غير موجودة'); return; }
+    roomId = roomInput;
+    isHost = false;
+  } else {
+    // Create new room
+    roomId = genId(6);
+    isHost = true;
+    await set(ref(db, `rooms/${roomId}/state`), {
+      isStudy:   true,
+      remaining: STUDY_SEC,
+      running:   false,
+      startedAt: null,
+      phase:     'study',
+    });
+  }
+
+  // Register member
+  await set(ref(db, `rooms/${roomId}/members/${userId}`), {
+    name:    userName,
+    points:  0,
+    joined:  Date.now(),
+    online:  true,
+  });
+
+  // Show room code screen briefly then go to app
+  document.getElementById('roomCodeDisplay').textContent = roomId;
+  show('room');
+  setTimeout(()=>{ show('app'); startListening(); }, 2000);
+};
+
+window.goToApp = function(){ show('app'); startListening(); };
+
+// ── Firebase listeners ────────────────────────────────────────
+function startListening(){
+  document.getElementById('roomCodeBadge').textContent = '🔑 '+roomId;
+
+  // Watch room state
+  unsubRoom = onValue(ref(db, `rooms/${roomId}/state`), snap=>{
+    if(!snap.exists()) return;
+    const s = snap.val();
+    isStudy   = s.isStudy;
+    totalSec  = isStudy ? STUDY_SEC : BREAK_SEC;
+
+    if(s.running && s.startedAt){
+      const elapsed = Math.floor((Date.now() - s.startedAt)/1000);
+      remaining = Math.max(0, s.remaining - elapsed);
+    } else {
+      remaining = s.remaining;
+    }
+
+    running = s.running;
+    syncUI();
+    if(s.running && !tickInterval) startTick();
+    if(!s.running && tickInterval){ clearInterval(tickInterval); tickInterval=null; }
+  });
+
+  // Watch members
+  onValue(ref(db, `rooms/${roomId}/members`), snap=>{
+    renderLeaderboard(snap.val()||{});
+  });
+}
+
+// ── Timer sync ────────────────────────────────────────────────
+function startTick(){
+  clearInterval(tickInterval);
+  tickInterval = setInterval(()=>{
+    if(remaining<=0){
+      clearInterval(tickInterval); tickInterval=null;
+      if(isHost) handlePhaseEnd();
+      return;
+    }
+    remaining--;
+    updateTimerDisplay();
+    updateRing();
+  }, 1000);
+}
+
+async function handlePhaseEnd(){
+  if(!isHost) return;
+  if(isStudy){
+    // Award point to all online members
+    const snap = await get(ref(db, `rooms/${roomId}/members`));
+    const members = snap.val()||{};
+    const updates = {};
+    for(const [id, m] of Object.entries(members)){
+      if(m.online) updates[`rooms/${roomId}/members/${id}/points`] = Math.min(5,(m.points||0)+1);
+    }
+    await update(ref(db), updates);
+
+    // Check if anyone won
+    const snap2 = await get(ref(db, `rooms/${roomId}/members`));
+    const members2 = snap2.val()||{};
+    const winners = Object.values(members2).filter(m=>m.points>=5).map(m=>m.name);
+    if(winners.length){
+      await set(ref(db, `rooms/${roomId}/event`), { type:'win', names: winners.join('، '), at: Date.now() });
+    }
+
+    // Switch to break
+    await update(ref(db, `rooms/${roomId}/state`), {
+      isStudy:false, remaining:BREAK_SEC, running:true, startedAt:Date.now(), phase:'break'
+    });
+  } else {
+    // Back to study
+    await update(ref(db, `rooms/${roomId}/state`), {
+      isStudy:true, remaining:STUDY_SEC, running:false, startedAt:null, phase:'study'
+    });
+  }
+}
+
+// ── Host controls ─────────────────────────────────────────────
+window.toggleTimer = async function(){
+  if(!isHost){ toast('⚠️ فقط المضيف يتحكم بالمؤقت'); return; }
+  if(running){
+    await update(ref(db, `rooms/${roomId}/state`), { running:false, remaining, startedAt:null });
+  } else {
+    await update(ref(db, `rooms/${roomId}/state`), { running:true, startedAt:Date.now(), remaining });
+  }
+};
+
+window.resetTimer = async function(){
+  if(!isHost){ toast('⚠️ فقط المضيف يتحكم'); return; }
+  clearInterval(tickInterval); tickInterval=null;
+  await update(ref(db, `rooms/${roomId}/state`), {
+    isStudy:true, remaining:STUDY_SEC, running:false, startedAt:null, phase:'study'
+  });
+};
+
+window.skipPhase = async function(){
+  if(!isHost){ toast('⚠️ فقط المضيف يتحكم'); return; }
+  clearInterval(tickInterval); tickInterval=null;
+  const nextStudy = !isStudy;
+  await update(ref(db, `rooms/${roomId}/state`), {
+    isStudy:nextStudy, remaining:nextStudy?STUDY_SEC:BREAK_SEC,
+    running:false, startedAt:null, phase:nextStudy?'study':'break'
+  });
+};
+
+window.resetDay = async function(){
+  if(!isHost) return;
+  // Reset all points
+  const snap = await get(ref(db, `rooms/${roomId}/members`));
+  const updates={};
+  for(const id of Object.keys(snap.val()||{}))
+    updates[`rooms/${roomId}/members/${id}/points`]=0;
+  await update(ref(db), updates);
+  await update(ref(db, `rooms/${roomId}/state`),{
+    isStudy:true,remaining:STUDY_SEC,running:false,startedAt:null
+  });
+  await set(ref(db, `rooms/${roomId}/event`), null);
+  document.getElementById('winOverlay').classList.remove('show');
+};
+
+// Watch win events
+function watchEvents(){
+  onValue(ref(db, `rooms/${roomId}/event`), snap=>{
+    if(!snap.exists()) return;
+    const e=snap.val();
+    if(e.type==='win'){
+      document.getElementById('winNames').textContent = e.names;
+      document.getElementById('winOverlay').classList.add('show');
+    }
+  });
+}
+
+// ── UI helpers ────────────────────────────────────────────────
+function fmt(sec){
+  return String(Math.floor(sec/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0');
+}
+function updateTimerDisplay(){
+  document.getElementById('timerDisplay').textContent = fmt(remaining);
+}
+function updateRing(){
+  const offset = CIRCUM*(1 - remaining/totalSec);
+  document.getElementById('ringProg').style.strokeDashoffset = offset;
+}
+function syncUI(){
+  updateTimerDisplay(); updateRing();
+  const badge = document.getElementById('modeBadge');
+  badge.textContent  = isStudy ? '📚 جلسة دراسة' : '☕ وقت الراحة';
+  badge.className    = 'mode-badge '+(isStudy?'study':'break');
+  document.getElementById('ringProg').className = 'ring-prog'+(isStudy?'':' break');
+  document.getElementById('startBtn').textContent = running ? '⏸ توقف' : '▶ ابدأ';
+  const hostControls = document.getElementById('hostControls');
+  if(hostControls) hostControls.style.display = isHost ? 'flex' : 'none';
+}
+
+function renderLeaderboard(members){
+  const list = Object.entries(members)
+    .map(([id,m])=>({...m,id}))
+    .sort((a,b)=>(b.points||0)-(a.points||0));
+  const el = document.getElementById('leaderboard');
+  el.innerHTML = list.map((m,i)=>{
+    const pts = m.points||0;
+    const stars = '⭐'.repeat(pts)+'☆'.repeat(Math.max(0,5-pts));
+    const isMe = m.id===userId;
+    return `<div class="member-row ${isMe?'me':''}">
+      <span class="rank">${i===0?'🥇':i===1?'🥈':i===2?'🥉':'#'+(i+1)}</span>
+      <span class="mname">${m.name}${isMe?' (أنت)':''}</span>
+      <span class="mstars">${stars}</span>
+      <span class="mpts">${pts}/5</span>
+    </div>`;
+  }).join('');
+}
+
+function toast(msg, dur=2800){
+  const t=document.getElementById('toast');
+  t.textContent=msg; t.classList.add('show');
+  setTimeout(()=>t.classList.remove('show'), dur);
+}
+
+// Copy room id
+window.copyRoom = function(){
+  navigator.clipboard.writeText(roomId).then(()=>toast('✅ تم نسخ كود الغرفة!'));
+};
+
+// Init ring
+document.getElementById('ringProg').style.strokeDasharray = CIRCUM;
+document.getElementById('ringProg').style.strokeDashoffset = 0;
+
+// Start on login screen
+show('login');
+</script>
+
+<style>
+:root{
+  --blush:#F9C8D9;--rose:#E87FA4;--deep:#C94F7C;
+  --petal:#FDE8F0;--lavender:#E8D5F0;--soft:#FFF0F5;
+  --text:#3D1A2E;--muted:#9B6B82;--white:#FFFFFF;
+}
+*{margin:0;padding:0;box-sizing:border-box;}
+body{font-family:'Cairo',sans-serif;background:var(--soft);color:var(--text);
+     min-height:100vh;display:flex;flex-direction:column;align-items:center;overflow-x:hidden;}
+.hidden{display:none!important;}
+
+/* Petals */
+.bg-petals{position:fixed;inset:0;pointer-events:none;z-index:0;overflow:hidden;}
+.petal{position:absolute;width:18px;height:22px;background:var(--blush);
+  border-radius:60% 40% 60% 40%/50% 60% 40% 50%;opacity:0;
+  animation:fall linear infinite;}
+.petal:nth-child(odd){background:var(--rose);}
+.petal:nth-child(3n){background:var(--lavender);}
+@keyframes fall{
+  0%{transform:translateY(-40px) rotate(0deg);opacity:.7;}
+  100%{transform:translateY(110vh) rotate(360deg);opacity:0;}
+}
+
+/* ── Login screen ── */
+#screen-login{
+  position:relative;z-index:1;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  min-height:100vh;padding:24px;gap:0;
+}
+.login-card{
+  background:var(--white);border:1.5px solid var(--blush);
+  border-radius:28px;padding:40px 36px;width:100%;max-width:400px;
+  box-shadow:0 8px 40px rgba(232,127,164,.18);
+  display:flex;flex-direction:column;align-items:center;gap:20px;
+}
+.login-card h1{font-size:2rem;font-weight:900;
+  background:linear-gradient(135deg,var(--deep),var(--rose));
+  -webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text;}
+.login-card p{color:var(--muted);font-size:.9rem;text-align:center;}
+.input-group{width:100%;display:flex;flex-direction:column;gap:8px;}
+.input-group label{font-size:.85rem;color:var(--muted);font-weight:600;}
+.inp{
+  width:100%;padding:12px 16px;border:1.5px solid var(--blush);
+  border-radius:12px;font-family:'Cairo',sans-serif;font-size:1rem;
+  background:var(--soft);color:var(--text);outline:none;
+  transition:border-color .2s;
+}
+.inp:focus{border-color:var(--rose);}
+.divider{color:var(--muted);font-size:.85rem;font-weight:600;}
+.btn{border:none;cursor:pointer;font-family:'Cairo',sans-serif;font-weight:700;
+  border-radius:999px;transition:transform .15s,box-shadow .15s;}
+.btn:active{transform:scale(.95);}
+.btn-main{padding:14px 44px;font-size:1.05rem;
+  background:linear-gradient(135deg,var(--deep),var(--rose));color:var(--white);
+  box-shadow:0 4px 18px rgba(201,79,124,.35);width:100%;}
+.btn-main:hover{box-shadow:0 6px 24px rgba(201,79,124,.5);transform:translateY(-1px);}
+.btn-sec{padding:10px 20px;font-size:.9rem;background:var(--petal);
+  color:var(--deep);border:2px solid var(--blush);}
+.btn-sec:hover{background:var(--blush);}
+
+/* ── Room code screen ── */
+#screen-room{
+  position:relative;z-index:1;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  min-height:100vh;padding:24px;gap:20px;
+}
+.room-card{
+  background:var(--white);border:1.5px solid var(--blush);border-radius:28px;
+  padding:40px;text-align:center;max-width:360px;width:100%;
+  box-shadow:0 8px 40px rgba(232,127,164,.18);
+}
+.room-card h2{font-size:1.4rem;font-weight:900;color:var(--deep);margin-bottom:8px;}
+.room-card p{color:var(--muted);font-size:.9rem;margin-bottom:20px;}
+.code-big{
+  font-size:3rem;font-weight:900;letter-spacing:6px;
+  background:linear-gradient(135deg,var(--deep),var(--rose));
+  -webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text;
+  margin-bottom:20px;
+}
+.copy-btn{padding:10px 28px;font-size:.9rem;
+  background:linear-gradient(135deg,var(--deep),var(--rose));color:var(--white);}
+
+/* ── App screen ── */
+#screen-app{
+  position:relative;z-index:1;
+  display:flex;flex-direction:column;align-items:center;
+  gap:22px;padding:22px 16px 48px;width:100%;max-width:560px;
+}
+.top-bar{
+  width:100%;display:flex;justify-content:space-between;align-items:center;
+}
+.room-badge{
+  display:inline-flex;align-items:center;gap:6px;
+  padding:6px 16px;border-radius:999px;
+  background:var(--white);border:1.5px solid var(--blush);
+  font-size:.85rem;font-weight:700;color:var(--deep);cursor:pointer;
+}
+.mode-badge{display:inline-flex;align-items:center;gap:8px;
+  padding:8px 22px;border-radius:999px;font-size:1rem;font-weight:700;
+  transition:background .5s,color .5s;}
+.mode-badge.study{background:var(--deep);color:var(--white);}
+.mode-badge.break{background:var(--lavender);color:var(--deep);}
+
+.timer-wrap{position:relative;display:flex;align-items:center;justify-content:center;}
+.timer-ring{transform:rotate(-90deg);filter:drop-shadow(0 8px 24px rgba(201,79,124,.25));}
+.ring-bg{fill:none;stroke:var(--blush);stroke-width:10;}
+.ring-prog{fill:none;stroke:var(--deep);stroke-width:10;stroke-linecap:round;
+  transition:stroke-dashoffset 1s linear,stroke .5s;}
+.ring-prog.break{stroke:var(--rose);}
+.timer-center{position:absolute;display:flex;flex-direction:column;align-items:center;}
+.timer-display{font-size:clamp(2.4rem,8vw,3.8rem);font-weight:900;color:var(--deep);line-height:1;}
+.host-tag{font-size:.7rem;color:var(--muted);margin-top:4px;letter-spacing:1px;}
+
+.controls{display:flex;gap:12px;align-items:center;flex-wrap:wrap;justify-content:center;}
+
+/* Leaderboard */
+.lb-card{
+  width:100%;background:var(--white);border:1.5px solid var(--blush);
+  border-radius:22px;padding:20px 22px;
+  box-shadow:0 4px 20px rgba(232,127,164,.12);
+}
+.lb-card h3{font-size:1rem;color:var(--muted);font-weight:600;margin-bottom:14px;}
+#leaderboard{display:flex;flex-direction:column;gap:10px;}
+.member-row{
+  display:grid;grid-template-columns:36px 1fr auto auto;
+  align-items:center;gap:8px;
+  padding:10px 14px;border-radius:14px;
+  background:var(--soft);border:1.5px solid transparent;
+  transition:border-color .3s;
+}
+.member-row.me{border-color:var(--rose);background:var(--petal);}
+.rank{font-size:1.2rem;text-align:center;}
+.mname{font-weight:700;font-size:.95rem;color:var(--text);}
+.mstars{font-size:.8rem;letter-spacing:1px;}
+.mpts{font-weight:900;color:var(--deep);font-size:.9rem;}
+
+/* Win overlay */
+.win-overlay{display:none;position:fixed;inset:0;z-index:100;
+  background:rgba(253,232,240,.92);backdrop-filter:blur(8px);
+  align-items:center;justify-content:center;flex-direction:column;
+  text-align:center;padding:24px;}
+.win-overlay.show{display:flex;}
+.win-box{background:var(--white);border-radius:28px;padding:40px 44px;
+  box-shadow:0 16px 60px rgba(201,79,124,.25);max-width:360px;
+  animation:bounceIn .6s cubic-bezier(.34,1.56,.64,1);}
+@keyframes bounceIn{0%{transform:scale(.5);opacity:0;}100%{transform:scale(1);opacity:1;}}
+.win-emoji{font-size:4rem;margin-bottom:12px;}
+.win-box h2{font-size:1.9rem;font-weight:900;
+  background:linear-gradient(135deg,var(--deep),var(--rose));
+  -webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text;margin-bottom:8px;}
+.win-box p{color:var(--muted);font-size:1rem;margin-bottom:24px;}
+.host-only-note{font-size:.8rem;color:var(--muted);margin-top:8px;}
+
+.toast{position:fixed;bottom:30px;left:50%;
+  transform:translateX(-50%) translateY(80px);
+  background:var(--deep);color:var(--white);
+  padding:12px 28px;border-radius:999px;font-size:.95rem;font-weight:700;
+  opacity:0;transition:transform .4s,opacity .4s;z-index:50;white-space:nowrap;}
+.toast.show{transform:translateX(-50%) translateY(0);opacity:1;}
+
+@media(max-width:420px){
+  .controls{flex-direction:column;}
+  .btn-main{width:100%;text-align:center;}
+}
+</style>
+</head>
+<body>
+
+<div class="bg-petals" id="petals"></div>
+
+<!-- ══ SCREEN: Login ══ -->
+<div id="screen-login">
+  <div class="login-card">
+    <div style="font-size:2.5rem">🌸</div>
+    <h1>غرفة الدراسة</h1>
+    <p>ادرس مع أصحابك وتنافسوا على النقاط!</p>
+
+    <div class="input-group">
+      <label>اسمك 👤</label>
+      <input class="inp" id="nameInput" placeholder="مثلاً: سارة" maxlength="20"/>
+    </div>
+
+    <div class="divider">── أو أدخل كود غرفة موجودة ──</div>
+
+    <div class="input-group">
+      <label>كود الغرفة (اختياري) 🔑</label>
+      <input class="inp" id="roomInput" placeholder="مثلاً: AB12CD" maxlength="6"
+             style="text-align:center;letter-spacing:4px;font-size:1.2rem;text-transform:uppercase"/>
+    </div>
+
+    <button class="btn btn-main" onclick="joinOrCreate()">
+      دخول / إنشاء غرفة 🚀
+    </button>
+  </div>
+</div>
+
+<!-- ══ SCREEN: Room code ══ -->
+<div id="screen-room" class="hidden">
+  <div class="room-card">
+    <h2>🎉 تم إنشاء الغرفة!</h2>
+    <p>شارك هذا الكود مع أصحابك ليدخلوا معك</p>
+    <div class="code-big" id="roomCodeDisplay">------</div>
+    <button class="btn btn-main copy-btn" onclick="navigator.clipboard.writeText(document.getElementById('roomCodeDisplay').textContent).then(()=>{}); goToApp()">
+      📋 نسخ الكود والدخول
+    </button>
+  </div>
+</div>
+
+<!-- ══ SCREEN: App ══ -->
+<div id="screen-app" class="hidden">
+
+  <div class="top-bar">
+    <div class="mode-badge study" id="modeBadge">📚 جلسة دراسة</div>
+    <div class="room-badge" id="roomCodeBadge" onclick="copyRoom()">🔑 ------</div>
+  </div>
+
+  <!-- Timer -->
+  <div class="timer-wrap">
+    <svg class="timer-ring" width="220" height="220" viewBox="0 0 240 240">
+      <circle class="ring-bg"   cx="120" cy="120" r="108"/>
+      <circle class="ring-prog" cx="120" cy="120" r="108" id="ringProg"
+              stroke-dasharray="678.6" stroke-dashoffset="0"/>
+    </svg>
+    <div class="timer-center">
+      <div class="timer-display" id="timerDisplay">90:00</div>
+      <div class="host-tag" id="hostTag"></div>
+    </div>
+  </div>
+
+  <!-- Controls (host only) -->
+  <div class="controls" id="hostControls" style="display:none">
+    <button class="btn btn-sec" onclick="resetTimer()">↺ إعادة</button>
+    <button class="btn btn-main" id="startBtn" onclick="toggleTimer()">▶ ابدأ</button>
+    <button class="btn btn-sec" onclick="skipPhase()">⏭ تخطي</button>
+  </div>
+  <div id="guestNote" style="color:var(--muted);font-size:.85rem;display:none">
+    ⏳ انتظر المضيف ليبدأ الجلسة
+  </div>
+
+  <!-- Leaderboard -->
+  <div class="lb-card">
+    <h3>🏆 لوحة المتسابقين — 5 نقاط للفوز</h3>
+    <div id="leaderboard">
+      <div style="color:var(--muted);text-align:center;font-size:.9rem">جاري التحميل...</div>
+    </div>
+  </div>
+
+</div>
+
+<!-- Win overlay -->
+<div class="win-overlay" id="winOverlay">
+  <div class="win-box">
+    <div class="win-emoji">🏆🌸🎉</div>
+    <h2>فاز اليوم!</h2>
+    <p id="winNames" style="font-weight:700;color:var(--deep);font-size:1.1rem;margin-bottom:8px"></p>
+    <p>أكملوا 5 جلسات دراسية كاملة! ✨</p>
+    <button class="btn btn-main" onclick="resetDay()" style="margin-top:16px">🔄 يوم جديد</button>
+    <div class="host-only-note" id="hostOnlyNote"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script type="module">
+// Extra UI logic that doesn't need Firebase imports
+// (host tag, guest note) — handled inside the module above after isHost is set
+// We use a small trick: poll after screen-app is shown
+const obs = new MutationObserver(()=>{
+  const appVisible = !document.getElementById('screen-app').classList.contains('hidden');
+  if(appVisible){
+    // These are set inside the module; safe to read window vars via setTimeout
+    setTimeout(()=>{
+      // hostTag and guestNote toggled by syncUI() inside module
+    }, 500);
+  }
+});
+obs.observe(document.getElementById('screen-app'), {attributes:true});
+</script>
+
+</body>
+</html>
